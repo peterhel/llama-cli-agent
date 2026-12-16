@@ -1,0 +1,469 @@
+diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
+index 2049008..f5dcd19 100644
+--- a/tools/cli/cli-context.cpp
++++ b/tools/cli/cli-context.cpp
+@@ -15,11 +15,30 @@
+ #include <map>
+ #include <set>
+ 
++#include <cstdlib>
++#include <sys/wait.h>
++#include <unistd.h>
++
+ using json = common_json;
+ 
++static std::string env_or(const char * name, const std::string & def) {
++    const char * v = std::getenv(name);
++    return (v && v[0]) ? std::string(v) : def;
++}
++
+ struct cli_context_impl {
+     json messages      = json::array();
+     json pending_media = json::array(); // staged multimodal content parts
++
++    // agent mode: tools run as `<agent_exec> '<script>'`, e.g. "sh -c" (host!) or
++    // "lxc exec box --user 1000 --cwd /work -- bash -c" (sandbox)
++    bool        agent           = env_or("LLAMA_CLI_AGENT", "") == "1";
++    bool        agent_yes       = env_or("LLAMA_CLI_AGENT_YES", "") == "1";
++    std::string agent_exec      = env_or("LLAMA_CLI_AGENT_EXEC", "sh -c");
++    int         agent_max_steps = std::atoi(env_or("LLAMA_CLI_AGENT_MAX_STEPS", "30").c_str());
++    size_t      agent_max_out   = (size_t) std::atoll(env_or("LLAMA_CLI_AGENT_MAX_OUTPUT", "6000").c_str());
++    int         agent_seq       = 0;
++    bool        agent_exec_set  = false; // set by /agent exec
+ };
+ 
+ cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {}
+@@ -347,6 +366,260 @@ void cli_context::write_output_file(const std::string & content) {
+     }
+ }
+ 
++//
++// agent mode
++//
++
++static const char * AGENT_SYSTEM_PROMPT =
++    "You can act on a Linux machine through tools. Use `bash` to run commands (each call is a fresh shell: "
++    "chain with && and use absolute paths), `read_file` to read line ranges, `write_file` to create files and "
++    "`edit_file` to replace one exact snippet. Batch independent commands into one call. Long outputs are "
++    "truncated; the full text is saved to a file you can read. When the task is done, answer normally without "
++    "calling a tool.";
++
++static constexpr size_t AGENT_READ_CAP = 4u << 20; // stop reading a tool's output after 4 MiB
++
++static json agent_tool(const char * name, const char * desc,
++                       const std::vector<std::pair<const char *, const char *>> & props,
++                       const std::vector<std::string> & required) {
++    json p = json::object();
++    for (const auto & [k, t] : props) {
++        json d = json::object();
++        d["type"] = t;
++        p[k] = d;
++    }
++    json params = json::object();
++    params["type"]       = "object";
++    params["properties"] = p;
++    params["required"]   = required;
++    json f = json::object();
++    f["name"]        = name;
++    f["description"] = desc;
++    f["parameters"]  = params;
++    json tool = json::object();
++    tool["type"]     = "function";
++    tool["function"] = f;
++    return tool;
++}
++
++static json agent_tools() {
++    json t = json::array();
++    t.push_back(agent_tool("bash", "Run a shell command and return its output and exit code.",
++                           {{"command", "string"}}, {"command"}));
++    t.push_back(agent_tool("read_file", "Read a text file with line numbers (default lines 1-200).",
++                           {{"path", "string"}, {"start", "integer"}, {"end", "integer"}}, {"path"}));
++    t.push_back(agent_tool("write_file", "Create or overwrite a file with the given content.",
++                           {{"path", "string"}, {"content", "string"}}, {"path", "content"}));
++    t.push_back(agent_tool("edit_file", "Replace exactly one occurrence of old_text with new_text in a file.",
++                           {{"path", "string"}, {"old_text", "string"}, {"new_text", "string"}},
++                           {"path", "old_text", "new_text"}));
++    return t;
++}
++
++// tolerant argument readers: models send numbers as strings, nulls, etc.
++static std::string arg_str(const json & a, const char * key) {
++    if (!a.contains(key)) return "";
++    const json & v = a.at(key);
++    if (v.is_string()) return v.get<std::string>();
++    if (v.is_null()) return "";
++    return v.dump();
++}
++
++static int64_t arg_int(const json & a, const char * key, int64_t def) {
++    if (!a.contains(key)) return def;
++    const json & v = a.at(key);
++    if (v.is_number()) return (int64_t) v.get<double>();
++    if (v.is_string()) {
++        char * end = nullptr;
++        std::string s = v.get<std::string>();
++        long long n = std::strtoll(s.c_str(), &end, 10);
++        return (end && end != s.c_str()) ? (int64_t) n : def;
++    }
++    return def;
++}
++
++static std::string shell_quote(const std::string & s) {
++    std::string out = "'";
++    for (char c : s) {
++        if (c == '\'') { out += "'\\''"; } else { out += c; }
++    }
++    return out + "'";
++}
++
++// move a byte offset back to the start of a UTF-8 character
++static size_t utf8_floor(const std::string & s, size_t pos) {
++    while (pos > 0 && pos < s.size() && ((unsigned char) s[pos] & 0xC0) == 0x80) pos--;
++    return pos;
++}
++
++// run `<exec> '<script>'` with stdin_data on stdin; returns combined stdout+stderr (capped at AGENT_READ_CAP)
++static std::string agent_shell(const std::string & exec, const std::string & script, const std::string & stdin_data,
++                               int & exit_code) {
++    std::string in_path = "/dev/null";
++    std::string tmpl_s = env_or("TMPDIR", "/tmp") + "/llama-cli-agent-XXXXXX";
++    std::vector<char> tmpl(tmpl_s.begin(), tmpl_s.end());
++    tmpl.push_back('\0');
++    bool tmp_used = false;
++    if (!stdin_data.empty()) {
++        int fd = mkstemp(tmpl.data());
++        if (fd < 0) { exit_code = -1; return "agent: cannot create temp file"; }
++        tmp_used = true;
++        bool ok = write(fd, stdin_data.data(), stdin_data.size()) == (ssize_t) stdin_data.size();
++        close(fd);
++        if (!ok) { unlink(tmpl.data()); exit_code = -1; return "agent: cannot write temp file"; }
++        in_path = tmpl.data();
++    }
++    std::string cmd = exec + " " + shell_quote(script) + " < " + shell_quote(in_path) + " 2>&1";
++    std::string out;
++    FILE * p = popen(cmd.c_str(), "r");
++    if (!p) {
++        exit_code = -1;
++        out = "agent: popen failed";
++    } else {
++        char buf[4096];
++        size_t n;
++        bool capped = false;
++        while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
++            out.append(buf, n);
++            if (out.size() >= AGENT_READ_CAP) { capped = true; break; }
++        }
++        int st = pclose(p); // closing the pipe early stops a runaway producer with SIGPIPE
++        exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
++        if (capped) out += "\n[agent: output capped at 4 MiB]\n";
++    }
++    if (tmp_used) { unlink(tmpl.data()); }
++    return out;
++}
++
++std::string cli_context::agent_run_tool(const std::string & name, const std::string & args_json) {
++    try {
++        json a = json::parse_no_throw(args_json.empty() ? std::string("{}") : args_json);
++        if (a.is_discarded() || !a.is_object()) {
++            return "error: tool arguments are not a JSON object: " + args_json;
++        }
++        const std::string & ex = impl->agent_exec;
++        int code = 0;
++        std::string out;
++        const std::string path = arg_str(a, "path");
++        if ((name == "read_file" || name == "write_file" || name == "edit_file") && path.empty()) {
++            return "error: missing path";
++        }
++        if (name == "bash") {
++            out = agent_shell(ex, arg_str(a, "command"), "", code);
++        } else if (name == "read_file") {
++            int64_t s = std::max<int64_t>(1, arg_int(a, "start", 1));
++            int64_t e = std::max<int64_t>(s, arg_int(a, "end", s + 199));
++            out = agent_shell(ex, "cat -- " + shell_quote(path) + string_format(
++                " | awk 'NR>=%lld && NR<=%lld {printf \"%%6d\\t%%s\\n\", NR, $0}'", (long long) s, (long long) e),
++                "", code);
++        } else if (name == "write_file") {
++            std::string content = arg_str(a, "content");
++            out = agent_shell(ex, "mkdir -p \"$(dirname -- " + shell_quote(path) + ")\" && cat > " + shell_quote(path),
++                              content, code);
++            if (code == 0) { out += string_format("wrote %zu bytes to %s", content.size(), path.c_str()); }
++        } else if (name == "edit_file") {
++            std::string old_t = arg_str(a, "old_text"), new_t = arg_str(a, "new_text");
++            std::string cur = agent_shell(ex, "cat -- " + shell_quote(path), "", code);
++            if (code != 0) { return string_format("exit %d\n%s", code, cur.c_str()); }
++            if (cur.size() >= AGENT_READ_CAP) { return "error: file too large for edit_file (>= 4 MiB)"; }
++            size_t pos = old_t.empty() ? std::string::npos : cur.find(old_t);
++            if (pos == std::string::npos) { return "error: old_text not found in " + path; }
++            if (cur.find(old_t, pos + 1) != std::string::npos) { return "error: old_text occurs more than once"; }
++            cur.replace(pos, old_t.size(), new_t);
++            out = agent_shell(ex, "cat > " + shell_quote(path), cur, code);
++            if (code == 0) { out += "edited " + path; }
++        } else {
++            return "error: unknown tool " + name;
++        }
++        if (out.size() > impl->agent_max_out) {
++            // keep head and tail (on UTF-8 boundaries), save the full output inside the sandbox
++            int c2 = 0;
++            std::string saved = string_format("/tmp/llama-cli-agent/out-%d.txt", ++impl->agent_seq);
++            agent_shell(ex, "mkdir -p /tmp/llama-cli-agent && cat > " + saved, out, c2);
++            size_t head = utf8_floor(out, impl->agent_max_out * 2 / 3);
++            size_t tail_start = utf8_floor(out, out.size() - (impl->agent_max_out - head));
++            out = out.substr(0, head) + string_format("\n[... %zu bytes truncated; %s ...]\n",
++                    tail_start - head, c2 == 0 ? ("full output: " + saved).c_str() : "full output could not be saved") +
++                  out.substr(tail_start);
++        }
++        return string_format("exit %d\n%s", code, out.c_str());
++    } catch (const std::exception & e) {
++        return std::string("error: ") + e.what();
++    }
++}
++
++// true when tools would run on the host without an explicit sandbox prefix (and the host was not allowed)
++static bool agent_on_host(bool exec_set) {
++    return env_or("LLAMA_CLI_AGENT_EXEC", "").empty() && !exec_set && env_or("LLAMA_CLI_AGENT_HOST_OK", "") != "1";
++}
++
++bool cli_context::agent_confirm(const std::string & summary) {
++    // auto-run only when a sandbox prefix was given explicitly (or the host was explicitly allowed)
++    const bool host = agent_on_host(impl->agent_exec_set);
++    if (impl->agent_yes && !host) {
++        ui::show_info(summary);
++        return true;
++    }
++    ui::user_turn ut;
++    std::string ans = string_strip(ut.read_input(false, (summary + "\nrun? [y/N/a=always] ").c_str()));
++    if ((ans == "a" || ans == "A") && !host) {
++        impl->agent_yes = true;
++        return true;
++    }
++    return ans == "y" || ans == "Y" || ans == "a" || ans == "A";
++}
++
++// put the agent instructions into the (single) system message
++void cli_context::agent_ensure_prompt() {
++    try {
++        if (impl->messages.size() > 0 && impl->messages[(size_t) 0].value("role", std::string()) == "system") {
++            json & sys = impl->messages[(size_t) 0];
++            const json & c = sys.at("content");
++            std::string text = c.is_string() ? c.get<std::string>() : c.dump();
++            if (text.find(AGENT_SYSTEM_PROMPT) == std::string::npos) {
++                sys["content"] = std::string(AGENT_SYSTEM_PROMPT) + "\n\n" + text;
++            }
++            return;
++        }
++        json msgs = json::array();
++        msgs.push_back({{"role", "system"}, {"content", AGENT_SYSTEM_PROMPT}});
++        for (const auto & m : impl->messages) {
++            msgs.push_back(m);
++        }
++        impl->messages = msgs;
++    } catch (const std::exception & e) {
++        ui::show_error(std::string("agent: ") + e.what());
++    }
++}
++
++void cli_context::agent_command(const std::string & args) {
++    std::string a = string_strip(args);
++    if (a == "on") {
++        impl->agent = true;
++    } else if (a == "off") {
++        impl->agent = false;
++    } else if (a == "yes") {
++        impl->agent_yes = true;
++    } else if (a == "ask") {
++        impl->agent_yes = false;
++    } else if (string_starts_with(a, "exec ")) {
++        impl->agent_exec = string_strip(a.substr(5));
++        impl->agent_exec_set = true;
++    }
++    if (impl->agent) {
++        agent_ensure_prompt();
++    }
++    const bool host = agent_on_host(impl->agent_exec_set);
++    ui::show_info(string_format("agent: %s | confirm: %s | exec: %s | max steps: %d",
++        impl->agent ? "on" : "off", impl->agent_yes && !host ? "no (always run)" : "yes",
++        impl->agent_exec.c_str(), impl->agent_max_steps));
++    if (impl->agent && host) {
++        ui::show_error("agent: tools run ON THIS HOST via `sh -c`",
++            "set LLAMA_CLI_AGENT_EXEC (e.g. \"docker exec -i box sh -c\" or \"lxc exec box -- bash -c\") or\n"
++            "/agent exec CMD to sandbox them; every call asks for confirmation until then");
++    }
++}
++
+ bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
+     json body = {
+         {"messages",          impl->messages},
+@@ -357,8 +630,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+     if (!client.model.empty()) {
+         body["model"] = client.model;
+     }
++    if (impl->agent) {
++        body["tools"] = agent_tools();
++        body["parallel_tool_calls"] = true;
++    }
+ 
+     bool stream_error = false;
++    json calls = json::array(); // agent mode: tool calls assembled from streamed deltas
+ 
+     ui::assistant_turn a;
+ 
+@@ -399,7 +677,31 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+                 a.push(ui::ASSISTANT_DISPLAY_MODE_CONTENT, text);
+             }
+         }
++        if (delta.contains("tool_calls") && delta.at("tool_calls").is_array()) {
++            for (const auto & tc : delta.at("tool_calls")) {
++                size_t idx = (size_t) tc.value("index", (int64_t) 0);
++                while (calls.size() <= idx) {
++                    calls.push_back({{"id", ""}, {"type", "function"},
++                                     {"function", {{"name", ""}, {"arguments", ""}}}});
++                }
++                json & c = calls[idx];
++                if (tc.contains("id") && tc.at("id").is_string() && !tc.at("id").get<std::string>().empty()) {
++                    c["id"] = tc.at("id").get<std::string>(); // the server re-sends the full id, do not append
++                }
++                if (tc.contains("function")) {
++                    const auto & f = tc.at("function");
++                    json & cf = c["function"];
++                    if (f.contains("name") && f.at("name").is_string() && !f.at("name").get<std::string>().empty()) {
++                        cf["name"] = f.at("name").get<std::string>(); // re-sent in full as it grows
++                    }
++                    if (f.contains("arguments") && f.at("arguments").is_string()) {
++                        cf["arguments"] = cf.value("arguments", std::string()) + f.at("arguments").get<std::string>();
++                    }
++                }
++            }
++        }
+     });
++    content_out.tool_calls_json = calls.dump();
+ 
+     cli_context::interrupted().store(false);
+ 
+@@ -412,6 +714,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+ 
+ int cli_context::run() {
+     add_system_prompt();
++    if (impl->agent) {
++        agent_command(""); // LLAMA_CLI_AGENT=1: add the agent system prompt and show the settings
++    }
+ 
+     std::string modalities = "text";
+     if (has_vision) {
+@@ -444,6 +749,7 @@ int cli_context::run() {
+     banner += "  /clear              clear the chat history\n";
+     banner += "  /read <file>        add a text file\n";
+     banner += "  /glob <pattern>     add text files using globbing pattern\n";
++    banner += "  /agent [on|off|yes|ask|exec CMD]  let the model run tools (bash, files) via CMD\n";
+     if (has_vision) {
+         banner += "  /image <file>       add an image file\n";
+     }
+@@ -531,9 +837,15 @@ int cli_context::run() {
+                 ui::show_error("No message to regenerate.");
+                 continue;
+             }
++        } else if (buffer == "/agent" || string_starts_with(buffer, "/agent ")) {
++            agent_command(buffer.size() > 6 ? buffer.substr(7) : "");
++            continue;
+         } else if (string_starts_with(buffer, "/clear")) {
+             impl->messages.clear();
+             add_system_prompt();
++            if (impl->agent) {
++                agent_ensure_prompt();
++            }
+ 
+             impl->pending_media = json::array();
+             ui::show_message("Chat history cleared.");
+@@ -626,16 +938,63 @@ int cli_context::run() {
+ 
+         cli_timings timings;
+         generated_content content;
+-        generate_completion(content, timings);
+-
+-        json assistant_msg = {
+-            {"role",    "assistant"},
+-            {"content", content.content}
+-        };
+-        if (!content.reasoning.empty()) {
+-            assistant_msg["reasoning_content"] = content.reasoning;
++        for (int step = 0; ; step++) {
++            content = generated_content();
++            generate_completion(content, timings);
++
++            json assistant_msg = {
++                {"role",    "assistant"},
++                {"content", content.content}
++            };
++            if (!content.reasoning.empty()) {
++                assistant_msg["reasoning_content"] = content.reasoning;
++            }
++            json calls = json::parse_no_throw(content.tool_calls_json);
++            const bool has_calls = impl->agent && !calls.is_discarded() && calls.is_array() && !calls.empty();
++            const bool stop_now = has_calls && (should_stop() || step >= impl->agent_max_steps);
++            if (has_calls && !stop_now) {
++                assistant_msg["tool_calls"] = calls; // only keep tool_calls that will get tool replies
++            }
++            impl->messages.push_back(std::move(assistant_msg));
++            if (!has_calls) {
++                break;
++            }
++            if (stop_now) {
++                ui::show_error(should_stop() ? "agent: interrupted, pending tool calls dropped"
++                    : string_format("agent: stopped after %d tool steps (LLAMA_CLI_AGENT_MAX_STEPS)", step));
++                break;
++            }
++            // run the tool calls, append the results, and let the model continue
++            for (size_t i = 0; i < calls.size(); i++) {
++                const json & c = calls[i];
++                std::string name = c.at("function").value("name", std::string());
++                std::string args = c.at("function").value("arguments", std::string());
++                std::string id   = c.value("id", std::string());
++                if (id.empty()) {
++                    id = string_format("call_%d_%zu", step, i);
++                }
++                std::string shown = args.size() > 300 ? args.substr(0, utf8_floor(args, 300)) + "..." : args;
++                if (should_stop()) {
++                    impl->messages.push_back({{"role", "tool"}, {"tool_call_id", id},
++                                              {"content", "interrupted by the user before running"}});
++                    continue;
++                }
++                std::string result = agent_confirm(string_format("\n[tool] %s %s", name.c_str(), shown.c_str()))
++                    ? agent_run_tool(name, args) : std::string("the user declined to run this tool call");
++                std::string preview = result.substr(0, std::min<size_t>(result.size(), 600));
++                ui::show_info(preview + (result.size() > 600 ? "\n[...]" : ""));
++                write_output_file(string_format("Tool %s %s:\n%s\n\n", name.c_str(), args.c_str(), result.c_str()));
++                impl->messages.push_back({
++                    {"role",         "tool"},
++                    {"tool_call_id", id},
++                    {"content",      result}
++                });
++            }
++            if (should_stop()) {
++                ui::show_error("agent: interrupted");
++                break;
++            }
+         }
+-        impl->messages.push_back(std::move(assistant_msg));
+ 
+         if (output_file) {
+             std::string out_content = "Assistant:\n";
+diff --git a/tools/cli/cli-context.h b/tools/cli/cli-context.h
+index 15ce4ef..cbafa52 100644
+--- a/tools/cli/cli-context.h
++++ b/tools/cli/cli-context.h
+@@ -55,8 +55,15 @@ private:
+     struct generated_content {
+         std::string reasoning;
+         std::string content;
++        std::string tool_calls_json = "[]"; // agent mode: accumulated OpenAI tool_calls (JSON array)
+     };
+     bool generate_completion(generated_content & content_out, cli_timings & timings);
++
++    // agent mode (/agent on): the model may call tools that run through a sandbox command prefix
++    void agent_command(const std::string & args);
++    std::string agent_run_tool(const std::string & name, const std::string & args_json);
++    bool agent_confirm(const std::string & summary);
++    void agent_ensure_prompt();
+     void fetch_server_props();
+     void add_system_prompt();
+     void push_user_message(const std::string & text);
