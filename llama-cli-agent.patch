@@ -1,8 +1,12 @@
 diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
-index 2049008..f0c2266 100644
+index 2049008..84cca6f 100644
 --- a/tools/cli/cli-context.cpp
 +++ b/tools/cli/cli-context.cpp
-@@ -15,11 +15,30 @@
+@@ -12,14 +12,34 @@
+ #include <cctype>
+ #include <filesystem>
+ #include <fstream>
++#include <iostream>
  #include <map>
  #include <set>
  
@@ -33,7 +37,7 @@ index 2049008..f0c2266 100644
  };
  
  cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {}
-@@ -347,6 +366,279 @@ void cli_context::write_output_file(const std::string & content) {
+@@ -347,6 +367,279 @@ void cli_context::write_output_file(const std::string & content) {
      }
  }
  
@@ -313,7 +317,7 @@ index 2049008..f0c2266 100644
  bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
      json body = {
          {"messages",          impl->messages},
-@@ -357,8 +649,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -357,8 +650,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
      if (!client.model.empty()) {
          body["model"] = client.model;
      }
@@ -327,7 +331,7 @@ index 2049008..f0c2266 100644
  
      ui::assistant_turn a;
  
-@@ -399,7 +696,31 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -399,10 +697,34 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
                  a.push(ui::ASSISTANT_DISPLAY_MODE_CONTENT, text);
              }
          }
@@ -357,9 +361,14 @@ index 2049008..f0c2266 100644
      });
 +    content_out.tool_calls_json = calls.dump();
  
-     cli_context::interrupted().store(false);
- 
-@@ -412,6 +733,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+-    cli_context::interrupted().store(false);
+-
++    // NOTE: do not clear the interrupt flag here — the agent loop and the REPL top-of-turn own it,
++    // so a Ctrl+C during generation is still visible to them. Cleared once per turn in run().
+     if (!err.empty()) {
+         ui::show_error(format_error_message(err));
+         return false;
+@@ -412,6 +734,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
  
  int cli_context::run() {
      add_system_prompt();
@@ -369,7 +378,14 @@ index 2049008..f0c2266 100644
  
      std::string modalities = "text";
      if (has_vision) {
-@@ -444,6 +768,7 @@ int cli_context::run() {
+@@ -439,11 +764,13 @@ int cli_context::run() {
+     }
+     banner += "\n";
+     banner += "available commands:\n";
+-    banner += "  /exit or Ctrl+C     stop or exit\n";
++    banner += "  /exit or Ctrl+D     quit\n";
++    banner += "  Ctrl+C              abort the current reply or tool (does not quit; Ctrl+\\ force-kills)\n";
+     banner += "  /regen              regenerate the last response\n";
      banner += "  /clear              clear the chat history\n";
      banner += "  /read <file>        add a text file\n";
      banner += "  /glob <pattern>     add text files using globbing pattern\n";
@@ -377,7 +393,33 @@ index 2049008..f0c2266 100644
      if (has_vision) {
          banner += "  /image <file>       add an image file\n";
      }
-@@ -531,9 +856,15 @@ int cli_context::run() {
+@@ -476,6 +803,7 @@ int cli_context::run() {
+     };
+ 
+     while (true) {
++        cli_context::interrupted().store(false);  // fresh turn: any earlier interrupt is now handled
+         std::string buffer;
+         {
+             ui::user_turn user_turn;
+@@ -498,11 +826,15 @@ int cli_context::run() {
+         }
+ 
+         if (should_stop()) {
++            // Ctrl+C while waiting for input: cancel the current line and stay in the REPL.
+             cli_context::interrupted().store(false);
+-            break;
++            std::cin.clear();  // --simple-io getline sets failbit on EINTR; clear so we don't read EOF next
++            cur_msg.clear();
++            impl->pending_media = json::array();
++            continue;
+         }
+ 
+-        // a submitted line always ends with a newline, an empty read is EOF
++        // an empty read with no interrupt is EOF (Ctrl+D) -> quit
+         if (buffer.empty()) {
+             break;
+         }
+@@ -531,9 +863,15 @@ int cli_context::run() {
                  ui::show_error("No message to regenerate.");
                  continue;
              }
@@ -393,7 +435,7 @@ index 2049008..f0c2266 100644
  
              impl->pending_media = json::array();
              ui::show_message("Chat history cleared.");
-@@ -626,16 +957,63 @@ int cli_context::run() {
+@@ -626,16 +964,63 @@ int cli_context::run() {
  
          cli_timings timings;
          generated_content content;
@@ -486,3 +528,24 @@ index 15ce4ef..cbafa52 100644
      void fetch_server_props();
      void add_system_prompt();
      void push_user_message(const std::string & text);
+diff --git a/tools/cli/cli.cpp b/tools/cli/cli.cpp
+index 92c8661..cb04234 100644
+--- a/tools/cli/cli.cpp
++++ b/tools/cli/cli.cpp
+@@ -16,13 +16,9 @@
+ 
+ #if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__)) || defined (_WIN32)
+ static void signal_handler(int) {
+-    if (cli_context::interrupted().load()) {
+-        // second Ctrl+C - exit immediately
+-        // make sure to clear colors before exiting (not using LOG or console.cpp here to avoid deadlock)
+-        fprintf(stdout, "\033[0m\n");
+-        fflush(stdout);
+-        std::exit(130);
+-    }
++    // Ctrl+C only ever requests an interrupt (abort the current generation/tool and return to the
++    // prompt). It never exits — at 2 tok/s the first press isn't instant, so a reflexive second press
++    // must not kill the process. Quit with /exit or Ctrl+D (EOF) instead.
+     cli_context::interrupted().store(true);
+ }
+ #endif

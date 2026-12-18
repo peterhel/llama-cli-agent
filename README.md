@@ -22,7 +22,11 @@ page through.
   want it to.
 - Output capped at 4 MiB while reading, truncated to `LLAMA_CLI_AGENT_MAX_OUTPUT` bytes (head + tail, UTF-8 safe)
   in the conversation; the full text goes to `/tmp/llama-cli-agent/out-N.txt` inside the sandbox.
-- Step limit, Ctrl+C stops after the current call, no dangling `tool_calls` in the history.
+- Step limit, no dangling `tool_calls` in the history.
+- **Ctrl+C never quits.** On a slow local model the first press isn't instant, so a reflexive second
+  press must not kill the run: Ctrl+C only aborts the current reply or tool and returns you to the
+  prompt (at the prompt it clears the current line). Quit with `/exit` or Ctrl+D; Ctrl+\ (SIGQUIT)
+  force-kills if something is truly wedged.
 
 ## The chunk queue (`next_chunk`)
 
