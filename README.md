@@ -12,8 +12,8 @@ page through.
 
 ## What it adds
 
-- `/agent on|off` — send four tools to the model: `bash`, `read_file` (line ranges), `write_file`, `edit_file`
-  (replace one exact snippet).
+- `/agent on|off` — send five tools to the model: `bash`, `read_file` (line ranges), `write_file`, `edit_file`
+  (replace one exact snippet), and `next_chunk` (the task queue, below).
 - Tool calls are parsed by llama-server (`--jinja` chat templates), so it works with any model whose template
   supports tools (tested: Qwen4-35B-A3B, GLM-5.3-Flash).
 - Every call is shown and asks `run? [y/N/a=always]`. `a`/`/agent yes` auto-runs, but only when a sandbox
@@ -23,6 +23,19 @@ page through.
 - Output capped at 4 MiB while reading, truncated to `LLAMA_CLI_AGENT_MAX_OUTPUT` bytes (head + tail, UTF-8 safe)
   in the conversation; the full text goes to `/tmp/llama-cli-agent/out-N.txt` inside the sandbox.
 - Step limit, Ctrl+C stops after the current call, no dangling `tool_calls` in the history.
+
+## The chunk queue (`next_chunk`)
+
+A slow local model fills its context fast, so you clear it between tasks. `next_chunk` lets the model
+pick up where it left off without you re-explaining anything: tasks are files in `chunks/` (relative to
+the agent's working directory), ordered by filename; finished ones are moved to `chunks/done/`. Calling
+`next_chunk` returns the next pending task's path plus a done/left count, so the loop is: `next_chunk` →
+read it → do it → `mv` it to `done/` → `/clear` → repeat. State lives in the file layout, not in any
+file's contents, so a fresh context resumes instantly. Point it at another directory with the `dir`
+argument for parallel queues.
+
+See [INIT-PROMPT.md](INIT-PROMPT.md) for a ready-to-paste prompt that makes the model self-drive this
+loop, and for the layout of a `chunks/` directory.
 
 ## Build
 
