@@ -1,45 +1,77 @@
-# Init prompt — the chunk loop
+# Init prompts — planning then the chunk loop
 
-Paste this to the model at the start of a session (or pass it with `-sys`). It explains the
-`next_chunk` workflow so the model self-drives one task at a time, which is what lets you clear the
-context between tasks on a slow local model without losing your place.
+A slow local model fills its context fast, so you work one task at a time and clear the context
+between tasks. The `chunk` CLI (installed alongside this patch) holds the queue so the model never
+has to remember previous tasks: it just asks for the next one.
+
+There are two phases, each with a prompt you can paste (or pass with `-sys`):
+
+1. **Structure** — the model turns a brief or a `TODO.md` into a queue of small task files.
+2. **Loop** — the model drains the queue, one task per fresh context.
+
+## `chunk` in one screen
+
+```
+chunk add <slug> [text...]   create chunks/NN_<slug>.md (NN auto-numbered). Body = the text,
+                             or piped stdin, or empty. Prints the path.
+chunk list                   the whole queue in order, plus a done / left count
+chunk next                   the next pending task's path AND its full contents
+chunk read <name>            print one task (pending or done) with line numbers
+chunk done [name]            move a task to done/ (no name = the next one in the queue)
+```
+
+Tasks are `*.md` files in `chunks/` (relative to the agent's working directory), served in
+numeric order (`01_`, `02_`, … `100_`). Finished ones move to `chunks/done/`. State lives in the
+file layout, not in any file's contents, so a fresh context resumes instantly. `chunk` only ever
+*moves and numbers* files — it never reads or judges what a task says.
+
+## Phase 1 — structure prompt
+
+```
+You are planning, not executing. Read the brief (or TODO.md) I point you at. First think
+through the work and write a short ordered plan. Then turn each step into one task by calling
+`chunk add <slug>` once per step, in order, piping the task's instructions in on stdin, e.g.:
+
+  printf 'Unpack app.apk into ./unpacked/ with apktool and list the output.' | chunk add unpack
+
+Keep each task small enough to finish in a single fresh context. Do NOT do the work now and do
+NOT put findings or conclusions in the tasks — only instructions. When done, run `chunk list`
+and show it to me. Then stop.
+```
+
+## Phase 2 — loop prompt
 
 ```
 You work through tasks one at a time, and your context is cleared between tasks — so you never
-remember previous ones. Always begin by calling the next_chunk tool. It returns the path of the
-next pending task file. Read that file, do what it says using your tools, and when the task is
-fully done move the file into the done/ subfolder (e.g. `mv chunks/03_foo.md chunks/done/`) to
-mark it complete. Then give a one-line result and stop — do not start the next task. If next_chunk
-reports there are no more chunks, say so and stop.
+remember previous ones. Always begin by running `chunk next` (via the bash tool). It prints the
+next task's path and its contents. Do what it says using your tools. When the task is fully
+done, run `chunk done <name>` with the filename it showed you (e.g. `chunk done 03_decompile.md`)
+to mark it complete. Then give a one-line result and stop — do not start the next task. If
+`chunk next` says there are no more chunks, say so and stop.
 ```
 
-## How the chunks are laid out
+Between tasks you `/clear`, then send a one-word nudge ("continue") — the model runs `chunk next`
+and picks up the next task with a clean context.
 
-`chunks/` lives in the directory your agent runs in — the cwd of `LLAMA_CLI_AGENT_EXEC` (for a
-container prefix, that container's working directory). All paths are relative to it. A chunk is one
-task, small enough to finish in a single fresh context:
+## The layout
 
 ```
 chunks/
-  01_unpack.md          <- pending tasks, run in filename order
+  01_unpack.md          <- pending tasks, served in numeric order
   02_manifest.md
   03_endpoints.md
   done/
     00_setup.md         <- finished tasks live here
 ```
 
-- **One file = one task.** Write the instruction for the task inside the file.
-- **Order = filename.** Prefix with `01_`, `02_`, … so `next_chunk` serves them in order.
-- **Done = moved to `done/`.** State lives in the file layout, not in any file's contents, so a
-  fresh context can resume instantly.
+- **One file = one task.** The instruction for the task is the file's contents.
+- **Order = the NN_ number.** `chunk add` assigns the next free number (across pending *and* done,
+  so numbers are never reused and the order is stable).
+- **Done = moved to `done/`.** `chunk done` does the move; nothing in a file's text marks state.
 
-## The loop
+## Without the `chunk` CLI
 
-1. `next_chunk` → path of the next task (it also prints how many are done / left).
-2. The model reads the file, does the work.
-3. The model moves the file to `done/`.
-4. You `/clear`.
-5. Repeat from 1.
-
-You (or a planning step) create the chunk files up front; from then on the model just drains the
-queue. Point `next_chunk` at another directory with its `dir` argument if you want several queues.
+The patch also ships a built-in `next_chunk` tool that follows the exact same convention (same
+`*.md` files, same numeric order, same `done/`). If `chunk` is on PATH the tool defers to it, so
+there is one behaviour either way; if it isn't, `next_chunk` still works on its own. `chunk` adds
+the `add`/`list`/`read`/`done` verbs that make the queue pleasant to build and drive by hand.

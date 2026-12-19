@@ -20,26 +20,51 @@ page through.
   prefix is configured.
 - All tools — including the file tools — run through one command prefix, so nothing touches the host unless you
   want it to.
-- Output capped at 4 MiB while reading, truncated to `LLAMA_CLI_AGENT_MAX_OUTPUT` bytes (head + tail, UTF-8 safe)
-  in the conversation; the full text goes to `/tmp/llama-cli-agent/out-N.txt` inside the sandbox.
+- Every `bash` command's output is teed to `/tmp/llama-cli-agent/out-N.txt` inside the sandbox, and the reply
+  leads with `exit C | N rader, M byte -> <file>` so a context-aware model sees the size first. Output within
+  `LLAMA_CLI_AGENT_MAX_OUTPUT` bytes is shown in full; larger output shows the first 40 / last 20 lines and the
+  model pages the rest with `read_file <file> <start> <end>`. The model's command is passed on stdin, so it is
+  never shell-quoted.
 - Step limit, no dangling `tool_calls` in the history.
 - **Ctrl+C never quits.** On a slow local model the first press isn't instant, so a reflexive second
   press must not kill the run: Ctrl+C only aborts the current reply or tool and returns you to the
   prompt (at the prompt it clears the current line). Quit with `/exit` or Ctrl+D; Ctrl+\ (SIGQUIT)
   force-kills if something is truly wedged.
 
-## The chunk queue (`next_chunk`)
+## The chunk queue (`chunk` / `next_chunk`)
 
-A slow local model fills its context fast, so you clear it between tasks. `next_chunk` lets the model
-pick up where it left off without you re-explaining anything: tasks are files in `chunks/` (relative to
-the agent's working directory), ordered by filename; finished ones are moved to `chunks/done/`. Calling
-`next_chunk` returns the next pending task's path plus a done/left count, so the loop is: `next_chunk` →
-read it → do it → `mv` it to `done/` → `/clear` → repeat. State lives in the file layout, not in any
-file's contents, so a fresh context resumes instantly. Point it at another directory with the `dir`
-argument for parallel queues.
+A slow local model fills its context fast, so you clear it between tasks. The queue lets the model
+pick up where it left off without you re-explaining anything: tasks are `*.md` files in `chunks/`
+(relative to the agent's working directory), served in numeric order (`01_`, `02_`, … `100_`);
+finished ones move to `chunks/done/`. State lives in the file layout, not in any file's contents,
+so a fresh context resumes instantly. The loop is: get the next task → do it → mark it done →
+`/clear` → repeat.
 
-See [INIT-PROMPT.md](INIT-PROMPT.md) for a ready-to-paste prompt that makes the model self-drive this
-loop, and for the layout of a `chunks/` directory.
+Two front-ends, one convention:
+
+- **`chunk`** (the script in this repo — put it on the sandbox's PATH) gives the model and you a
+  small verb set:
+
+  | | |
+  |---|---|
+  | `chunk add <slug> [text]` | create `chunks/NN_<slug>.md`, NN auto-numbered (body = text, stdin, or empty) |
+  | `chunk list` | the whole queue in order + a done/left count |
+  | `chunk next` | the next task's path **and its contents** |
+  | `chunk read <name>` | one task, with line numbers |
+  | `chunk done [name]` | move a task to `done/` (no name = the next one) |
+
+  Numbering is `max+1` across both pending and `done/`, so numbers are never reused and order is
+  stable. Name matching is by basename only (literal substring), so a task name can't reach a file
+  outside the queue. It only moves and numbers files — it never reads or judges a task's contents.
+
+- **`next_chunk`** (a built-in tool, so it works with no extra install) follows the *exact same*
+  convention and, if `chunk` is on PATH, simply defers to `chunk next` — one behaviour either way.
+  It returns the next pending task's path plus a done/left count. Point it at another directory with
+  the `dir` argument for parallel queues.
+
+See [INIT-PROMPT.md](INIT-PROMPT.md) for ready-to-paste prompts — one that makes the model turn a
+brief into the queue (`chunk add`), and one that makes it self-drive the loop — and for the layout
+of a `chunks/` directory.
 
 ## Build
 
@@ -71,13 +96,24 @@ llama-cli -m model.gguf --jinja -c 32768
 | `LLAMA_CLI_AGENT_HOST_OK` | off | `1` = allow auto-run on the host (you were warned) |
 | `LLAMA_CLI_AGENT_MAX_STEPS` | 30 | tool rounds per user message |
 | `LLAMA_CLI_AGENT_MAX_OUTPUT` | 6000 | bytes of tool output kept in the conversation |
+| `LLAMA_CLI_AGENT_PERSIST` | on | `0` = one-shot shell per `bash` call instead of the persistent session |
 
 Commands: `/agent` (status), `/agent on|off`, `/agent yes|ask`, `/agent exec CMD`.
+
+### The persistent shell
+
+`bash` calls run in one long-lived shell inside the sandbox, so `cd` and environment variables
+survive from one call to the next, and a relative path in a later `read_file`/`write_file`/`edit_file`
+resolves against wherever the model last `cd`'d. Each command is delivered to that shell by a
+random-nonce here-document and run with `. cmd </dev/null`, so the command needs no shell-quoting
+and a command that reads stdin (a bare `cat`, a REPL) gets EOF instead of eating the control
+channel. If the shell ever dies (e.g. the model runs `exit`), it is restarted on the next call and
+`cd`/env reset. Set `LLAMA_CLI_AGENT_PERSIST=0` to go back to a fresh shell per call.
 
 ## Caveats
 
 - The model decides what to run. Without a sandbox it acts with your user's rights; keep confirmation on.
-- Each `bash` call is a fresh shell (no persistent `cd`/variables).
+- A hung `bash` command blocks until it finishes or you press Ctrl+C (which drops the shell and restarts it).
 - Reasoning models: cap thinking (`--reasoning-budget N`), or a single step can take minutes on slow hardware.
 
 ## License

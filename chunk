@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# chunk — a tiny task queue for the llama-cli agent loop. Tasks are files in a directory
+# (default ./chunks), ordered by an auto-assigned NN_ prefix; finished ones move to done/.
+# Structural only: it never reads or judges a chunk's contents (except `read`/`next`, which just
+# print them). Pairs with the `next_chunk` tool in the llama-cli agent patch (same convention).
+#
+#   chunk add <slug> [text...]   create chunks/NN_<slug>.md (NN auto-incremented). Body = text args,
+#                                else stdin, else empty. Prints the path.
+#   chunk list                   show the queue: pending in order, then done count
+#   chunk next                   print the next pending chunk's path AND its contents
+#   chunk read <name>            print one chunk (pending or done) with line numbers
+#   chunk done [name]            move a chunk to done/ (no name = the next pending one)
+#
+# Dir override: $CHUNK_DIR (default "chunks", relative to the current directory).
+set -u
+DIR=${CHUNK_DIR:-chunks}
+
+# pending chunks, sorted by their numeric NN_ prefix (NOT lexicographically, so 100 follows 99, not 1)
+_pending() {
+    find "$DIR" -maxdepth 1 -type f -name '*.md' -printf '%f\n' 2>/dev/null |
+        sort -t_ -k1,1n | awk -v d="$DIR" 'NF{print d"/"$0}'
+}
+_count_done() { find "$DIR/done" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' '; }
+_count_pending() { _pending | grep -c . ; }
+
+_next_num() {
+    local max=0 f b n
+    for f in "$DIR"/[0-9]*_*.md "$DIR"/done/[0-9]*_*.md; do
+        [ -e "$f" ] || continue
+        b=$(basename "$f"); n=${b%%_*}
+        case "$n" in ''|*[!0-9]*) continue ;; esac
+        n=$((10#$n)); [ "$n" -gt "$max" ] && max=$n
+    done
+    local width=2; [ $((max + 1)) -ge 100 ] && width=3
+    printf "%0${width}d" $((max + 1))
+}
+
+# _match <scope> <name>: resolve a user-given name to ONE chunk by its basename.
+#   scope "pending" searches only $DIR; "any" also searches $DIR/done.
+# Matches basename exactly, basename+.md, or as a LITERAL substring (quoted in the case, so
+# a name with * ? [ matches literally, never as a glob). Only real files in the queue dirs are
+# ever considered, so a name like "../LOG.md" cannot reach a file outside the queue.
+# Prints the path on a unique match (return 0); 0 matches -> return 1; >1 -> list and return 2.
+_match() {
+    local scope=$1 name=$2 d f b hits=""
+    local dirs="$DIR"; [ "$scope" = any ] && dirs="$DIR $DIR/done"
+    for d in $dirs; do
+        for f in "$d"/*.md; do
+            [ -e "$f" ] || continue
+            b=${f##*/}
+            if [ "$b" = "$name" ] || [ "$b" = "$name.md" ]; then echo "$f"; return 0; fi
+            case "$b" in *"$name"*) hits="$hits$f
+" ;; esac
+        done
+    done
+    local n; n=$(printf '%s' "$hits" | grep -c .)
+    if [ "$n" = 1 ]; then printf '%s' "$hits" | head -1; return 0; fi
+    [ "$n" -gt 1 ] && { echo "chunk: flera chunkar matchar '$name':" >&2; printf '%s' "$hits" >&2; return 2; }
+    return 1
+}
+
+cmd=${1:-help}; shift 2>/dev/null || true
+case "$cmd" in
+  add)
+    slug=${1:-}; shift 2>/dev/null || true
+    slug=$(printf '%s' "$slug" | tr ' /' '--' | tr -cd 'A-Za-z0-9._-')
+    [ -n "$slug" ] || { echo "chunk add: ange en slug, t.ex. chunk add setup-tools" >&2; exit 2; }
+    mkdir -p "$DIR"
+    f="$DIR/$(_next_num)_${slug}.md"
+    if [ "$#" -gt 0 ]; then printf '%s\n' "$*" > "$f"
+    elif [ ! -t 0 ]; then cat > "$f"
+    else : > "$f"; fi
+    echo "skapade $f"
+    ;;
+  list|ls)
+    mkdir -p "$DIR/done"
+    echo "kö i $DIR/  (klara: $(_count_done), kvar: $(_count_pending))"
+    _pending | while read -r f; do [ -n "$f" ] && echo "  [ ] $(basename "$f")"; done
+    find "$DIR/done" -maxdepth 1 -type f -name '*.md' 2>/dev/null | LC_ALL=C sort |
+        while read -r f; do [ -n "$f" ] && echo "  [x] $(basename "$f")"; done
+    ;;
+  next)
+    mkdir -p "$DIR/done"
+    nf=$(_pending | head -1)
+    if [ -z "$nf" ]; then echo "inga fler chunkar i $DIR/ (klara: $(_count_done))"; exit 0; fi
+    echo "=== $nf  (klara: $(_count_done), kvar: $(_count_pending)) ==="
+    cat "$nf"
+    echo; echo "--- när den är klar: chunk done $(basename "$nf")"
+    ;;
+  read)
+    [ -n "${1:-}" ] || { echo "chunk read: ange ett namn (chunk list visar dem)" >&2; exit 2; }
+    t=$(_match any "$1") || { st=$?; [ "$st" = 2 ] && exit 2; echo "chunk read: hittar ingen chunk '$1'" >&2; exit 2; }
+    echo "=== $t ==="; nl -ba "$t"
+    ;;
+  done)
+    if [ "$#" -ge 1 ]; then
+        t=$(_match pending "$1") || { st=$?; [ "$st" = 2 ] && exit 2; echo "chunk done: hittar ingen väntande chunk '$1'" >&2; exit 2; }
+    else
+        t=$(_pending | head -1)
+        [ -n "$t" ] || { echo "chunk done: kön är tom" >&2; exit 2; }
+    fi
+    mkdir -p "$DIR/done"
+    if mv "$t" "$DIR/done/"; then
+        echo "klar: $(basename "$t") → $DIR/done/  (kvar: $(_count_pending))"
+    else
+        echo "chunk done: kunde inte flytta $t" >&2; exit 1
+    fi
+    ;;
+  help|-h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "chunk: okänt kommando '$cmd' (chunk help)" >&2; exit 2 ;;
+esac

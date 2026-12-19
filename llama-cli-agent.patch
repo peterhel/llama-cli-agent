@@ -1,8 +1,8 @@
 diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
-index 2049008..84cca6f 100644
+index 2049008..3513904 100644
 --- a/tools/cli/cli-context.cpp
 +++ b/tools/cli/cli-context.cpp
-@@ -12,14 +12,34 @@
+@@ -12,14 +12,49 @@
  #include <cctype>
  #include <filesystem>
  #include <fstream>
@@ -11,6 +11,11 @@ index 2049008..84cca6f 100644
  #include <set>
  
 +#include <cstdlib>
++#include <cstring>
++#include <csignal>
++#include <cerrno>
++#include <random>
++#include <poll.h>
 +#include <sys/wait.h>
 +#include <unistd.h>
 +
@@ -34,10 +39,20 @@ index 2049008..84cca6f 100644
 +    size_t      agent_max_out   = (size_t) std::atoll(env_or("LLAMA_CLI_AGENT_MAX_OUTPUT", "6000").c_str());
 +    int         agent_seq       = 0;
 +    bool        agent_exec_set  = false; // set by /agent exec
++
++    // persistent sandbox shell: one long-lived `<agent_exec> 'exec bash'` per run, so cd/env
++    // survive across bash calls. Each command is delivered by nonce here-doc and run with
++    // `. file </dev/null`, so it needs no quoting and can never eat the control channel.
++    bool        persist         = env_or("LLAMA_CLI_AGENT_PERSIST", "1") != "0";
++    pid_t       persist_pid     = -1;   // -1 = no live shell
++    int         persist_in      = -1;   // we write commands here (child stdin)
++    int         persist_out     = -1;   // we read results here (child stdout+stderr)
++    std::string persist_sent;           // this shell's sentinel marker
++    std::string agent_cwd;              // last cwd reported by the shell (so file tools follow a cd)
  };
  
  cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {}
-@@ -347,6 +367,279 @@ void cli_context::write_output_file(const std::string & content) {
+@@ -347,6 +382,433 @@ void cli_context::write_output_file(const std::string & content) {
      }
  }
  
@@ -172,6 +187,136 @@ index 2049008..84cca6f 100644
 +    return out;
 +}
 +
++// ---- persistent sandbox shell ------------------------------------------------------------
++// One long-lived `<agent_exec> 'exec bash'` reading commands from a pipe, so cd/env survive
++// across bash calls. Each command is delivered by a nonce here-doc and run with
++// `. file </dev/null` (source, so cd/env persist; /dev/null stdin, so a command that reads
++// stdin cannot eat the control channel). Output is teed to a file; only a size header plus a
++// head/tail preview return on the shell's stdout, framed by a per-shell sentinel line that
++// also carries the exit code and the new cwd. Validated against the sandbox before this port.
++
++static std::string persist_rand_tok(const char * prefix) {
++    static std::mt19937_64 rng{std::random_device{}()};
++    static const char * hex = "0123456789abcdef";
++    std::string s = prefix;
++    uint64_t v = rng();
++    for (int i = 0; i < 12; i++) { s += hex[v & 0xf]; v >>= 4; }
++    return s + "__";
++}
++
++static void persist_kill(cli_context_impl * impl) {
++    if (impl->persist_in  >= 0) { close(impl->persist_in);  impl->persist_in  = -1; }
++    if (impl->persist_out >= 0) { close(impl->persist_out); impl->persist_out = -1; }
++    if (impl->persist_pid > 0) {
++        kill(impl->persist_pid, SIGKILL);
++        int st; waitpid(impl->persist_pid, &st, 0);
++    }
++    impl->persist_pid = -1;
++}
++
++// read child stdout until the sentinel line "<sent>END <code> <cwd>"; fills code/cwd, returns the
++// body before it. On child death (EOF) or Ctrl+C, kills the shell and returns false.
++static bool persist_read(cli_context_impl * impl, int & code, std::string & cwd, std::string & body) {
++    const std::string marker = "\n" + impl->persist_sent + "END ";
++    std::string buf;
++    char rb[4096];
++    for (;;) {
++        struct pollfd pfd { impl->persist_out, POLLIN, 0 };
++        int pr = poll(&pfd, 1, 200);
++        if (pr < 0) { if (errno == EINTR) { if (should_stop()) { persist_kill(impl); return false; } continue; }
++                      persist_kill(impl); return false; }
++        if (pr == 0) { if (should_stop()) { persist_kill(impl); return false; } continue; }
++        ssize_t n = read(impl->persist_out, rb, sizeof(rb));
++        if (n < 0) { if (errno == EINTR) continue; persist_kill(impl); return false; }
++        if (n == 0) { persist_kill(impl); return false; }             // EOF => shell died
++        buf.append(rb, (size_t) n);
++        size_t p = buf.find(marker);
++        if (p != std::string::npos) {
++            body = buf.substr(0, p);
++            size_t ls = p + 1;                                        // start of the sentinel line
++            size_t le = buf.find('\n', ls);
++            std::string line = buf.substr(ls, le == std::string::npos ? std::string::npos : le - ls);
++            std::string rest = line.substr(impl->persist_sent.size() + 3); // past "END "
++            size_t sp = rest.find(' ');
++            code = std::atoi(rest.substr(0, sp).c_str());
++            cwd  = sp == std::string::npos ? std::string() : rest.substr(sp + 1);
++            return true;
++        }
++        if (buf.size() > AGENT_READ_CAP) { persist_kill(impl); return false; }
++    }
++}
++
++static bool persist_write(cli_context_impl * impl, const std::string & s) {
++    const char * p = s.data(); size_t left = s.size();
++    while (left > 0) {
++        ssize_t n = write(impl->persist_in, p, left);
++        if (n < 0) { if (errno == EINTR) continue; return false; }
++        if (n == 0) { return false; }
++        p += (size_t) n; left -= (size_t) n;
++    }
++    return true;
++}
++
++// spawn `<agent_exec> 'exec bash'` via /bin/sh -c, wired to two pipes; run the prelude and sync.
++static bool persist_spawn(cli_context_impl * impl) {
++    signal(SIGPIPE, SIG_IGN);                                         // a dead shell must not kill us
++    int in_pipe[2], out_pipe[2];
++    if (pipe(in_pipe) != 0) { return false; }
++    if (pipe(out_pipe) != 0) { close(in_pipe[0]); close(in_pipe[1]); return false; }
++    pid_t pid = fork();
++    if (pid < 0) { close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]); return false; }
++    if (pid == 0) {
++        dup2(in_pipe[0], 0); dup2(out_pipe[1], 1); dup2(out_pipe[1], 2);
++        close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
++        std::string full = impl->agent_exec + " 'exec bash'";
++        execl("/bin/sh", "sh", "-c", full.c_str(), (char *) nullptr);
++        _exit(127);
++    }
++    close(in_pipe[0]); close(out_pipe[1]);
++    impl->persist_pid  = pid;
++    impl->persist_in   = in_pipe[1];
++    impl->persist_out  = out_pipe[0];
++    impl->persist_sent = persist_rand_tok("__CC_");
++    std::string pre = "mkdir -p /tmp/llama-cli-agent; ulimit -f 204800 2>/dev/null; "
++                      "printf '\\n" + impl->persist_sent + "END 0 %s\\n' \"$PWD\"\n";
++    if (!persist_write(impl, pre)) { persist_kill(impl); return false; }
++    int code; std::string cwd, body;
++    if (!persist_read(impl, code, cwd, body)) { return false; }
++    impl->agent_cwd = cwd;
++    return true;
++}
++
++// run one command in the persistent shell; return the tool text (header + inline head/tail).
++static std::string persist_run(cli_context_impl * impl, const std::string & command) {
++    if (impl->persist_pid < 0 && !persist_spawn(impl)) { return "agent: could not start persistent shell"; }
++    std::string of = string_format("/tmp/llama-cli-agent/out-%d.txt", ++impl->agent_seq);
++    std::string mx = std::to_string(impl->agent_max_out);
++    std::string delim = persist_rand_tok("__CMD_");
++    while (("\n" + command + "\n").find("\n" + delim + "\n") != std::string::npos) { delim = persist_rand_tok("__CMD_"); }
++    std::string d =
++        "cat > /tmp/llama-cli-agent/cmd.sh <<'" + delim + "'\n" + command + "\n" + delim + "\n"
++        ". /tmp/llama-cli-agent/cmd.sh </dev/null > " + of + " 2>&1; __cc=$?\n"
++        "__l=$(wc -l < " + of + "); __b=$(wc -c < " + of + ")\n"
++        "printf 'exit %d | %d rader, %d byte -> %s\\n' \"$__cc\" \"$__l\" \"$__b\" \"" + of + "\"\n"
++        "if [ \"$__b\" -le " + mx + " ]; then cat " + of + "; "
++        "else printf '[for stort; read_file %s <start> <end>]\\n' \"" + of + "\"; "
++        "head -n 40 " + of + " | head -c 3000; printf '\\n[...]\\n'; tail -n 20 " + of + " | tail -c 1500; fi\n"
++        "printf '\\n" + impl->persist_sent + "END %d %s\\n' \"$__cc\" \"$PWD\"\n";
++    if (!persist_write(impl, d)) {                                    // shell died between calls: restart once
++        persist_kill(impl);
++        if (!persist_spawn(impl) || !persist_write(impl, d)) { persist_kill(impl); return "agent: persistent shell write failed"; }
++    }
++    int code; std::string cwd, body;
++    if (!persist_read(impl, code, cwd, body)) {
++        if (should_stop()) { return "[avbrutet]"; }
++        return "agent: persistent shell died mid-command (cd/env reset) — try again";
++    }
++    impl->agent_cwd = cwd;
++    if (!body.empty() && body.front() == '\n') { body.erase(0, 1); }
++    while (!body.empty() && body.back() == '\n') { body.pop_back(); }
++    return body;
++}
++
 +std::string cli_context::agent_run_tool(const std::string & name, const std::string & args_json) {
 +    try {
 +        json a = json::parse_no_throw(args_json.empty() ? std::string("{}") : args_json);
@@ -185,41 +330,65 @@ index 2049008..84cca6f 100644
 +        if ((name == "read_file" || name == "write_file" || name == "edit_file") && path.empty()) {
 +            return "error: missing path";
 +        }
++        // file tools are one-shot shells, so prefix them with the persistent shell's current dir,
++        // so a relative path resolves against wherever the model last `cd`'d in a bash call
++        const std::string cwd_pfx = impl->agent_cwd.empty() ? std::string()
++                                    : ("cd " + shell_quote(impl->agent_cwd) + " 2>/dev/null; ");
 +        if (name == "bash") {
-+            out = agent_shell(ex, arg_str(a, "command"), "", code);
++            if (impl->persist) {
++                return persist_run(impl.get(), arg_str(a, "command")); // persistent shell: cd/env survive
++            }
++            // fallback (LLAMA_CLI_AGENT_PERSIST=0): one-shot shell. The command is delivered on stdin
++            // (no shell-quoting) to a wrapper that tees output to a file and leads with a size header.
++            std::string outp = string_format("/tmp/llama-cli-agent/out-%d.txt", ++impl->agent_seq);
++            std::string mx = std::to_string(impl->agent_max_out);
++            std::string wrapper =
++                "mkdir -p /tmp/llama-cli-agent; bash > " + outp + " 2>&1; c=$?; "
++                "l=$(wc -l < " + outp + "); b=$(wc -c < " + outp + "); "
++                "echo \"exit $c | $l rader, $b byte -> " + outp + "\"; "
++                "if [ \"$b\" -le " + mx + " ]; then cat " + outp + "; "
++                "else echo \"[for stort; read_file " + outp + " <start> <end> for resten]\"; "
++                "head -n 40 " + outp + " | head -c 3000; echo; echo '[...]'; "
++                "tail -n 20 " + outp + " | tail -c 1500; fi";
++            return agent_shell(ex, wrapper, arg_str(a, "command"), code);  // header already carries exit/size
 +        } else if (name == "read_file") {
 +            int64_t s = std::max<int64_t>(1, arg_int(a, "start", 1));
 +            int64_t e = std::max<int64_t>(s, arg_int(a, "end", s + 199));
-+            out = agent_shell(ex, "cat -- " + shell_quote(path) + string_format(
++            out = agent_shell(ex, cwd_pfx + "cat -- " + shell_quote(path) + string_format(
 +                " | awk 'NR>=%lld && NR<=%lld {printf \"%%6d\\t%%s\\n\", NR, $0}'", (long long) s, (long long) e),
 +                "", code);
 +        } else if (name == "write_file") {
 +            std::string content = arg_str(a, "content");
-+            out = agent_shell(ex, "mkdir -p \"$(dirname -- " + shell_quote(path) + ")\" && cat > " + shell_quote(path),
++            out = agent_shell(ex, cwd_pfx + "mkdir -p \"$(dirname -- " + shell_quote(path) + ")\" && cat > " + shell_quote(path),
 +                              content, code);
 +            if (code == 0) { out += string_format("wrote %zu bytes to %s", content.size(), path.c_str()); }
 +        } else if (name == "edit_file") {
 +            std::string old_t = arg_str(a, "old_text"), new_t = arg_str(a, "new_text");
-+            std::string cur = agent_shell(ex, "cat -- " + shell_quote(path), "", code);
++            std::string cur = agent_shell(ex, cwd_pfx + "cat -- " + shell_quote(path), "", code);
 +            if (code != 0) { return string_format("exit %d\n%s", code, cur.c_str()); }
 +            if (cur.size() >= AGENT_READ_CAP) { return "error: file too large for edit_file (>= 4 MiB)"; }
 +            size_t pos = old_t.empty() ? std::string::npos : cur.find(old_t);
 +            if (pos == std::string::npos) { return "error: old_text not found in " + path; }
 +            if (cur.find(old_t, pos + 1) != std::string::npos) { return "error: old_text occurs more than once"; }
 +            cur.replace(pos, old_t.size(), new_t);
-+            out = agent_shell(ex, "cat > " + shell_quote(path), cur, code);
++            out = agent_shell(ex, cwd_pfx + "cat > " + shell_quote(path), cur, code);
 +            if (code == 0) { out += "edited " + path; }
 +        } else if (name == "next_chunk") {
 +            std::string d = arg_str(a, "dir"); if (d.empty()) d = "chunks";
 +            std::string q = shell_quote(d);
-+            std::string script =
-+                "d=" + q + "; mkdir -p \"$d/done\" 2>/dev/null; "
-+                "nextf=$(find \"$d\" -maxdepth 1 -type f 2>/dev/null | sort | head -1); "
-+                "ndone=$(find \"$d/done\" -maxdepth 1 -type f 2>/dev/null | wc -l); "
-+                "nrem=$(find \"$d\" -maxdepth 1 -type f 2>/dev/null | wc -l); "
-+                "if [ -z \"$nextf\" ]; then echo \"inga fler chunkar i $d/ (klara: $ndone)\"; "
-+                "else echo \"nästa chunk: $nextf\"; echo \"klara: $ndone, kvar: $nrem\"; "
-+                "echo \"läs den med read_file, gör jobbet, kör sedan: mv \\\"$nextf\\\" \\\"$d/done/\\\"\"; fi";
++            // Same convention as the `chunk` CLI (llama-cli-agent repo): tasks are *.md files
++            // ordered by their numeric NN_ prefix (numeric, so 100 follows 99 not 1), done ones
++            // in done/. If `chunk` is installed, defer to it so there is one implementation.
++            std::string script = cwd_pfx +
++                "d=" + q + "; if command -v chunk >/dev/null 2>&1; then CHUNK_DIR=\"$d\" chunk next; exit; fi; "
++                "mkdir -p \"$d/done\" 2>/dev/null; "
++                "pend(){ find \"$d\" -maxdepth 1 -type f -name '*.md' -printf '%f\\n' 2>/dev/null | sort -t_ -k1,1n; }; "
++                "nextb=$(pend | head -1); "
++                "ndone=$(find \"$d/done\" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l); "
++                "nrem=$(pend | grep -c .); "
++                "if [ -z \"$nextb\" ]; then echo \"inga fler chunkar i $d/ (klara: $ndone)\"; "
++                "else echo \"nästa chunk: $d/$nextb\"; echo \"klara: $ndone, kvar: $nrem\"; "
++                "echo \"läs den med read_file, gör jobbet, kör sedan: mv \\\"$d/$nextb\\\" \\\"$d/done/\\\"\"; fi";
 +            out = agent_shell(ex, script, "", code);
 +            return out;  // ingen trunkering/exit-rad behövs för detta lilla svar
 +        } else {
@@ -317,7 +486,7 @@ index 2049008..84cca6f 100644
  bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
      json body = {
          {"messages",          impl->messages},
-@@ -357,8 +650,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -357,8 +819,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
      if (!client.model.empty()) {
          body["model"] = client.model;
      }
@@ -331,7 +500,7 @@ index 2049008..84cca6f 100644
  
      ui::assistant_turn a;
  
-@@ -399,10 +697,34 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -399,10 +866,34 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
                  a.push(ui::ASSISTANT_DISPLAY_MODE_CONTENT, text);
              }
          }
@@ -368,7 +537,7 @@ index 2049008..84cca6f 100644
      if (!err.empty()) {
          ui::show_error(format_error_message(err));
          return false;
-@@ -412,6 +734,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -412,6 +903,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
  
  int cli_context::run() {
      add_system_prompt();
@@ -378,7 +547,7 @@ index 2049008..84cca6f 100644
  
      std::string modalities = "text";
      if (has_vision) {
-@@ -439,11 +764,13 @@ int cli_context::run() {
+@@ -439,11 +933,13 @@ int cli_context::run() {
      }
      banner += "\n";
      banner += "available commands:\n";
@@ -393,7 +562,7 @@ index 2049008..84cca6f 100644
      if (has_vision) {
          banner += "  /image <file>       add an image file\n";
      }
-@@ -476,6 +803,7 @@ int cli_context::run() {
+@@ -476,6 +972,7 @@ int cli_context::run() {
      };
  
      while (true) {
@@ -401,7 +570,7 @@ index 2049008..84cca6f 100644
          std::string buffer;
          {
              ui::user_turn user_turn;
-@@ -498,11 +826,15 @@ int cli_context::run() {
+@@ -498,11 +995,15 @@ int cli_context::run() {
          }
  
          if (should_stop()) {
@@ -419,7 +588,7 @@ index 2049008..84cca6f 100644
          if (buffer.empty()) {
              break;
          }
-@@ -531,9 +863,15 @@ int cli_context::run() {
+@@ -531,9 +1032,15 @@ int cli_context::run() {
                  ui::show_error("No message to regenerate.");
                  continue;
              }
@@ -435,7 +604,7 @@ index 2049008..84cca6f 100644
  
              impl->pending_media = json::array();
              ui::show_message("Chat history cleared.");
-@@ -626,16 +964,63 @@ int cli_context::run() {
+@@ -626,16 +1133,63 @@ int cli_context::run() {
  
          cli_timings timings;
          generated_content content;
@@ -508,6 +677,12 @@ index 2049008..84cca6f 100644
  
          if (output_file) {
              std::string out_content = "Assistant:\n";
+@@ -679,4 +1233,5 @@ void cli_context::shutdown() {
+         output_file->close();
+         output_file.reset();
+     }
++    persist_kill(impl.get());
+ }
 diff --git a/tools/cli/cli-context.h b/tools/cli/cli-context.h
 index 15ce4ef..cbafa52 100644
 --- a/tools/cli/cli-context.h
