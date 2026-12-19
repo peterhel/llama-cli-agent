@@ -57,6 +57,12 @@ Two front-ends, one convention:
   stable. Name matching is by basename only (literal substring), so a task name can't reach a file
   outside the queue. It only moves and numbers files — it never reads or judges a task's contents.
 
+  `chunk next` keeps `chunks/next_chunk.md` pointing at the current task (a symlink, so it is never
+  served as a task itself), giving a stable path to read without knowing the number or listing the
+  directory. With an empty queue it distinguishes two cases: all tasks done (exit 0), versus nothing
+  planned yet — which **fails** (exit 3) telling you to plan the work with `chunk add` first, rather
+  than leaving a weak model to guess.
+
 - **`next_chunk`** (a built-in tool, so it works with no extra install) follows the *exact same*
   convention and, if `chunk` is on PATH, simply defers to `chunk next` — one behaviour either way.
   It returns the next pending task's path plus a done/left count. Point it at another directory with

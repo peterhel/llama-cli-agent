@@ -1,5 +1,5 @@
 diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
-index 2049008..3513904 100644
+index 2049008..e132e2a 100644
 --- a/tools/cli/cli-context.cpp
 +++ b/tools/cli/cli-context.cpp
 @@ -12,14 +12,49 @@
@@ -52,7 +52,7 @@ index 2049008..3513904 100644
  };
  
  cli_context::cli_context(const common_params & params) : params(params), impl(new cli_context_impl()) {}
-@@ -347,6 +382,433 @@ void cli_context::write_output_file(const std::string & content) {
+@@ -347,6 +382,435 @@ void cli_context::write_output_file(const std::string & content) {
      }
  }
  
@@ -386,9 +386,11 @@ index 2049008..3513904 100644
 +                "nextb=$(pend | head -1); "
 +                "ndone=$(find \"$d/done\" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l); "
 +                "nrem=$(pend | grep -c .); "
-+                "if [ -z \"$nextb\" ]; then echo \"inga fler chunkar i $d/ (klara: $ndone)\"; "
-+                "else echo \"nästa chunk: $d/$nextb\"; echo \"klara: $ndone, kvar: $nrem\"; "
-+                "echo \"läs den med read_file, gör jobbet, kör sedan: mv \\\"$d/$nextb\\\" \\\"$d/done/\\\"\"; fi";
++                "if [ -n \"$nextb\" ]; then ln -sfn \"$nextb\" \"$d/next_chunk.md\"; "   // well-known path, no probing
++                "echo \"nästa chunk: $d/$nextb\"; echo \"klara: $ndone, kvar: $nrem\"; "
++                "echo \"läs den (eller $d/next_chunk.md), gör jobbet, kör sedan: mv \\\"$d/$nextb\\\" \\\"$d/done/\\\"\"; "
++                "elif [ \"$ndone\" -gt 0 ]; then rm -f \"$d/next_chunk.md\"; echo \"klart: alla $ndone chunkar avklarade ($d/done/).\"; "
++                "else rm -f \"$d/next_chunk.md\"; echo \"ingen kö i $d/ än — planera arbetet först och lägg upp uppgifterna med: chunk add <slug> (en per steg). Kör sedan next_chunk igen.\" >&2; exit 3; fi";
 +            out = agent_shell(ex, script, "", code);
 +            return out;  // ingen trunkering/exit-rad behövs för detta lilla svar
 +        } else {
@@ -486,7 +488,7 @@ index 2049008..3513904 100644
  bool cli_context::generate_completion(generated_content & content_out, cli_timings & timings) {
      json body = {
          {"messages",          impl->messages},
-@@ -357,8 +819,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -357,8 +821,13 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
      if (!client.model.empty()) {
          body["model"] = client.model;
      }
@@ -500,7 +502,7 @@ index 2049008..3513904 100644
  
      ui::assistant_turn a;
  
-@@ -399,10 +866,34 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -399,10 +868,34 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
                  a.push(ui::ASSISTANT_DISPLAY_MODE_CONTENT, text);
              }
          }
@@ -537,7 +539,7 @@ index 2049008..3513904 100644
      if (!err.empty()) {
          ui::show_error(format_error_message(err));
          return false;
-@@ -412,6 +903,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
+@@ -412,6 +905,9 @@ bool cli_context::generate_completion(generated_content & content_out, cli_timin
  
  int cli_context::run() {
      add_system_prompt();
@@ -547,7 +549,7 @@ index 2049008..3513904 100644
  
      std::string modalities = "text";
      if (has_vision) {
-@@ -439,11 +933,13 @@ int cli_context::run() {
+@@ -439,11 +935,13 @@ int cli_context::run() {
      }
      banner += "\n";
      banner += "available commands:\n";
@@ -562,7 +564,7 @@ index 2049008..3513904 100644
      if (has_vision) {
          banner += "  /image <file>       add an image file\n";
      }
-@@ -476,6 +972,7 @@ int cli_context::run() {
+@@ -476,6 +974,7 @@ int cli_context::run() {
      };
  
      while (true) {
@@ -570,7 +572,7 @@ index 2049008..3513904 100644
          std::string buffer;
          {
              ui::user_turn user_turn;
-@@ -498,11 +995,15 @@ int cli_context::run() {
+@@ -498,11 +997,15 @@ int cli_context::run() {
          }
  
          if (should_stop()) {
@@ -588,7 +590,7 @@ index 2049008..3513904 100644
          if (buffer.empty()) {
              break;
          }
-@@ -531,9 +1032,15 @@ int cli_context::run() {
+@@ -531,9 +1034,15 @@ int cli_context::run() {
                  ui::show_error("No message to regenerate.");
                  continue;
              }
@@ -604,7 +606,7 @@ index 2049008..3513904 100644
  
              impl->pending_media = json::array();
              ui::show_message("Chat history cleared.");
-@@ -626,16 +1133,63 @@ int cli_context::run() {
+@@ -626,16 +1135,63 @@ int cli_context::run() {
  
          cli_timings timings;
          generated_content content;
@@ -677,7 +679,7 @@ index 2049008..3513904 100644
  
          if (output_file) {
              std::string out_content = "Assistant:\n";
-@@ -679,4 +1233,5 @@ void cli_context::shutdown() {
+@@ -679,4 +1235,5 @@ void cli_context::shutdown() {
          output_file->close();
          output_file.reset();
      }

@@ -23,6 +23,14 @@ _pending() {
 _count_done() { find "$DIR/done" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' '; }
 _count_pending() { _pending | grep -c . ; }
 
+# refresh $DIR/next_chunk.md -> the current head task (or remove it when the queue is empty).
+# It is a symlink, so it is -type l (not -type f) and _pending never serves it as a task.
+_relink() {
+    local h; h=$(_pending | head -1)
+    if [ -n "$h" ]; then ln -sfn "$(basename "$h")" "$DIR/next_chunk.md"
+    else rm -f "$DIR/next_chunk.md"; fi
+}
+
 _next_num() {
     local max=0 f b n
     for f in "$DIR"/[0-9]*_*.md "$DIR"/done/[0-9]*_*.md; do
@@ -48,6 +56,7 @@ _match() {
         for f in "$d"/*.md; do
             [ -e "$f" ] || continue
             b=${f##*/}
+            [ "$b" = "next_chunk.md" ] && continue        # the head symlink, not a task
             if [ "$b" = "$name" ] || [ "$b" = "$name.md" ]; then echo "$f"; return 0; fi
             case "$b" in *"$name"*) hits="$hits$f
 " ;; esac
@@ -70,6 +79,7 @@ case "$cmd" in
     if [ "$#" -gt 0 ]; then printf '%s\n' "$*" > "$f"
     elif [ ! -t 0 ]; then cat > "$f"
     else : > "$f"; fi
+    _relink
     echo "skapade $f"
     ;;
   list|ls)
@@ -81,8 +91,18 @@ case "$cmd" in
     ;;
   next)
     mkdir -p "$DIR/done"
+    _relink
     nf=$(_pending | head -1)
-    if [ -z "$nf" ]; then echo "inga fler chunkar i $DIR/ (klara: $(_count_done))"; exit 0; fi
+    if [ -z "$nf" ]; then
+        nd=$(_count_done)
+        if [ "$nd" -gt 0 ]; then
+            echo "klart: alla $nd chunkar avklarade ($DIR/done/). Inget mer att göra."; exit 0
+        fi
+        # tom kö och inget avklarat => inget är planerat. Felar, så modellen planerar i stället för att leta.
+        echo "ingen kö i $DIR/ än — planera arbetet först och lägg upp uppgifterna med:" >&2
+        echo "  chunk add <slug>   (en per steg, instruktionen på stdin). Kör sedan chunk next igen." >&2
+        exit 3
+    fi
     echo "=== $nf  (klara: $(_count_done), kvar: $(_count_pending)) ==="
     cat "$nf"
     echo; echo "--- när den är klar: chunk done $(basename "$nf")"
@@ -101,6 +121,7 @@ case "$cmd" in
     fi
     mkdir -p "$DIR/done"
     if mv "$t" "$DIR/done/"; then
+        _relink
         echo "klar: $(basename "$t") → $DIR/done/  (kvar: $(_count_pending))"
     else
         echo "chunk done: kunde inte flytta $t" >&2; exit 1

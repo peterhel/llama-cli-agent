@@ -9,9 +9,9 @@ T=$(mktemp -d)
 cd "$T"
 export CHUNK_DIR=chunks
 
-# tom kö
-ok "next på tom kö säger inga fler" '"$CHUNK" next | grep -q "inga fler chunkar"'
-ok "next på tom kö ger exit 0"      '"$CHUNK" next >/dev/null'
+# tom kö och inget planerat => felar med planera-först-direktiv (så modellen inte letar med ls)
+ok "next utan plan ber om planering" '"$CHUNK" next 2>&1 | grep -qi "planera"'
+ok "next utan plan felar (exit!=0)"  '! "$CHUNK" next >/dev/null 2>&1'
 
 # add numrerar från 01 och i ordning
 "$CHUNK" add setup "installera verktyg" >/dev/null
@@ -31,9 +31,16 @@ ok "list visar 01_setup"          '"$CHUNK" list | grep -q "\[ \] 01_setup.md"'
 ok "next pekar på 01_setup"       '"$CHUNK" next | grep -q "=== chunks/01_setup.md"'
 ok "next visar innehållet"        '"$CHUNK" next | grep -q "installera verktyg"'
 
+# symlänk next_chunk.md -> aktuellt steg (välkänd sökväg, ingen letning), exkluderad från kön
+ok "next_chunk.md är symlänk"      '[ -L chunks/next_chunk.md ]'
+ok "symlänk pekar på huvudet (01)" '[ "$(readlink chunks/next_chunk.md)" = "01_setup.md" ]'
+ok "symlänk ger huvudets innehåll" 'grep -q "installera verktyg" chunks/next_chunk.md'
+ok "symlänk räknas inte som chunk" '[ "$("$CHUNK" list | grep -o "kvar: [0-9]*")" = "kvar: 3" ]'
+
 # done utan namn flyttar nästa (01), sedan serverar next 02
 "$CHUNK" done >/dev/null
 ok "01 flyttad till done/"        '[ -f chunks/done/01_setup.md ] && [ ! -f chunks/01_setup.md ]'
+ok "symlänk följer done (->02)"    '[ "$(readlink chunks/next_chunk.md)" = "02_obtain-apk.md" ]'
 ok "next pekar nu på 02"          '"$CHUNK" next | grep -q "02_obtain-apk.md"'
 ok "done-räknaren är 1"           '[ "$("$CHUNK" list | grep -o "klara: [0-9]*")" = "klara: 1" ]'
 
@@ -48,6 +55,9 @@ ok "read visar radnummer"         '"$CHUNK" read 03_recon | grep -qE "^ *1[[:spa
 
 # done på tom kö felar, okänt namn felar
 "$CHUNK" done >/dev/null; "$CHUNK" done >/dev/null  # töm 03,04
+ok "symlänk borta när kön tom"      '[ ! -e chunks/next_chunk.md ]'
+ok "next när allt klart: avklarade" '"$CHUNK" next | grep -qi "avklarade"'
+ok "next när allt klart: exit 0"    '"$CHUNK" next >/dev/null'
 ok "done på tom kö ger fel"       '! "$CHUNK" done 2>/dev/null'
 ok "okänt namn ger fel"           '! "$CHUNK" done finnsinte 2>/dev/null'
 ok "okänt kommando ger fel"       '! "$CHUNK" blaha 2>/dev/null'

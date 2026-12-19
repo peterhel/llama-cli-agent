@@ -25,6 +25,10 @@ numeric order (`01_`, `02_`, … `100_`). Finished ones move to `chunks/done/`. 
 file layout, not in any file's contents, so a fresh context resumes instantly. `chunk` only ever
 *moves and numbers* files — it never reads or judges what a task says.
 
+`chunk next` also refreshes `chunks/next_chunk.md` — a symlink that always points at the current
+task — so you can read the task from that one stable path without knowing its number, and never
+need to `ls` the directory. (It is a symlink, so it is never served as a task itself.)
+
 ## Phase 1 — structure prompt
 
 ```
@@ -43,11 +47,13 @@ and show it to me. Then stop.
 
 ```
 You work through tasks one at a time, and your context is cleared between tasks — so you never
-remember previous ones. Always begin by running `chunk next` (via the bash tool). It prints the
-next task's path and its contents. Do what it says using your tools. When the task is fully
-done, run `chunk done <name>` with the filename it showed you (e.g. `chunk done 03_decompile.md`)
-to mark it complete. Then give a one-line result and stop — do not start the next task. If
-`chunk next` says there are no more chunks, say so and stop.
+remember previous ones. Always begin by running `chunk next` (via the bash tool) — do not look
+around with ls or find first; `chunk next` tells you everything. It prints the next task's path
+and contents (also at the stable path chunks/next_chunk.md). Do what it says using your tools.
+When the task is fully done, run `chunk done <name>` with the filename it showed you (e.g.
+`chunk done 03_decompile.md`). Then give a one-line result and stop — do not start the next task.
+If `chunk next` reports all chunks are done, say so and stop. If instead it says there is no queue
+yet, stop and plan the work first: create the tasks with `chunk add`, then run `chunk next` again.
 ```
 
 Between tasks you `/clear`, then send a one-word nudge ("continue") — the model runs `chunk next`
