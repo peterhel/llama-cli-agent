@@ -1,5 +1,5 @@
 diff --git a/tools/cli/cli-context.cpp b/tools/cli/cli-context.cpp
-index 2049008..e132e2a 100644
+index 2049008..dc097bd 100644
 --- a/tools/cli/cli-context.cpp
 +++ b/tools/cli/cli-context.cpp
 @@ -12,14 +12,49 @@
@@ -382,7 +382,7 @@ index 2049008..e132e2a 100644
 +            std::string script = cwd_pfx +
 +                "d=" + q + "; if command -v chunk >/dev/null 2>&1; then CHUNK_DIR=\"$d\" chunk next; exit; fi; "
 +                "mkdir -p \"$d/done\" 2>/dev/null; "
-+                "pend(){ find \"$d\" -maxdepth 1 -type f -name '*.md' -printf '%f\\n' 2>/dev/null | sort -t_ -k1,1n; }; "
++                "pend(){ find \"$d\" -maxdepth 1 -type f -name '*.md' -printf '%f\\n' 2>/dev/null | LC_ALL=C sort -t_ -k1,1n; }; "
 +                "nextb=$(pend | head -1); "
 +                "ndone=$(find \"$d/done\" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l); "
 +                "nrem=$(pend | grep -c .); "

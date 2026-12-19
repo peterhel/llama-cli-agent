@@ -15,10 +15,12 @@
 set -u
 DIR=${CHUNK_DIR:-chunks}
 
-# pending chunks, sorted by their numeric NN_ prefix (NOT lexicographically, so 100 follows 99, not 1)
+# pending chunks, sorted by their numeric NN_ prefix (NOT lexicographically, so 100 follows 99, not
+# 1). LC_ALL=C makes the tie-break deterministic for files that share a number (e.g. hand-made
+# 03_decompile + 03_decompile_1a): C byte order puts 03_decompile before 03_decompile_1a before 04.
 _pending() {
     find "$DIR" -maxdepth 1 -type f -name '*.md' -printf '%f\n' 2>/dev/null |
-        sort -t_ -k1,1n | awk -v d="$DIR" 'NF{print d"/"$0}'
+        LC_ALL=C sort -t_ -k1,1n | awk -v d="$DIR" 'NF{print d"/"$0}'
 }
 _count_done() { find "$DIR/done" -maxdepth 1 -type f -name '*.md' 2>/dev/null | wc -l | tr -d ' '; }
 _count_pending() { _pending | grep -c . ; }

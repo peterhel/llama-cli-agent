@@ -71,6 +71,14 @@ ok "next serverar 98 före 100"    'CHUNK_DIR=$CHUNK_DIR "$CHUNK" next | grep -q
 ok "list listar 98,99,100 i ordning" '[ "$(CHUNK_DIR=$CHUNK_DIR "$CHUNK" list | grep -o "[0-9]*_[abc].md" | tr "\n" " ")" = "98_a.md 99_b.md 100_c.md " ]'
 rm -rf "$R"
 
+# deterministisk ordning för hand-skapade dubbletter av samma nummer (03_decompile + 03_decompile_1a)
+R=$(mktemp -d); CHUNK_DIR=$R/c; mkdir -p "$CHUNK_DIR"
+: > "$CHUNK_DIR/04_capture.md"; : > "$CHUNK_DIR/03_decompile.md"
+: > "$CHUNK_DIR/03_decompile_1a.md"; : > "$CHUNK_DIR/03_decompile_4a.md"
+ok "underchunkar: 03 före 03_1a före 04" '[ "$(CHUNK_DIR=$CHUNK_DIR "$CHUNK" list | grep -o "0[0-9]_[a-z_0-9]*.md" | tr "\n" " ")" = "03_decompile.md 03_decompile_1a.md 03_decompile_4a.md 04_capture.md " ]'
+ok "next väljer 03_decompile deterministiskt" 'CHUNK_DIR=$CHUNK_DIR "$CHUNK" next | grep -q "=== $CHUNK_DIR/03_decompile.md"'
+rm -rf "$R"
+
 # [FRÅGA 2] numreringen tar hänsyn till högsta numret som bara finns i done/
 R=$(mktemp -d); export CHUNK_DIR=$R/c; mkdir -p "$CHUNK_DIR/done"
 : > "$CHUNK_DIR/02_x.md"; : > "$CHUNK_DIR/done/05_y.md"   # högsta (05) bara i done/
